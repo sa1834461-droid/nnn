@@ -87,6 +87,7 @@ GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
 COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
+TASK_LINKS_FILE = os.path.join(CURRENT_DIR, "vplink_tasks.json")
 NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
 TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
@@ -2690,21 +2691,34 @@ async def api_account_restart(request):
 
 
 # User Auth APIs
+async def _device_id_from_body(body: dict) -> str:
+    device_id = str(body.get("device_id", "")).strip().lower()
+    if not re.fullmatch(r"[a-f0-9]{64}", device_id):
+        return ""
+    return device_id
+
+
 async def api_register(request):
     body = await request.json()
     u = str(body.get("username", "")).strip().lower()
     p = str(body.get("password", "")).strip()
-    if not u or len(p) < 4:
-        return aiohttp.web.json_response({"ok": False, "error": "Invalid username or password"})
+    device_id = await _device_id_from_body(body)
+    if not u or len(p) < 4 or not device_id:
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid username, password, or device verification"})
     users = load_users()
     if u in users:
         return aiohttp.web.json_response({"ok": False, "error": "Username already exists"})
+    # A verified device may own only one account.
+    for existing_user in users.values():
+        if existing_user.get("device_id") == device_id:
+            return aiohttp.web.json_response({"ok": False, "error": "Already have an account on this device"})
     users[u] = {
         "password": _hash_password(p),
         "is_admin": False,
         "credits": 4,
         "guilds": [],
         "created": time.time(),
+        "device_id": device_id,
     }
     save_users(users)
     return aiohttp.web.json_response({"ok": True})
@@ -2714,10 +2728,23 @@ async def api_login(request):
     body = await request.json()
     u = str(body.get("username", "")).strip().lower()
     p = str(body.get("password", "")).strip()
+    device_id = await _device_id_from_body(body)
     users = load_users()
     user_rec = users.get(u)
     if not user_rec or user_rec.get("password") != _hash_password(p):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
+    if not user_rec.get("is_admin", False):
+        if not device_id:
+            return aiohttp.web.json_response({"ok": False, "error": "Device verification failed"})
+        bound_device = user_rec.get("device_id")
+        if bound_device and bound_device != device_id:
+            return aiohttp.web.json_response({"ok": False, "error": "This account is registered to another device"})
+        if not bound_device:
+            for other_name, other_user in users.items():
+                if other_name != u and other_user.get("device_id") == device_id:
+                    return aiohttp.web.json_response({"ok": False, "error": "Already have an account on this device"})
+            user_rec["device_id"] = device_id
+            save_users(users)
     tok = _make_session_token()
     _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False)}
     resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})
@@ -2750,22 +2777,47 @@ async def api_me(request):
 
 
 async def api_redeem(request):
-    s = _current_user(request)
-    if not s:
+    session = _current_user(request)
+    if not session:
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
     code = str(body.get("code", "")).strip().upper()
     coupons = load_coupons()
-    if code not in coupons or coupons[code].get("used_by"):
-        return aiohttp.web.json_response({"ok": False, "error": "Invalid or expired coupon"})
-    credits = coupons[code].get("credits", 0)
-    coupons[code]["used_by"] = s["username"]
-    coupons[code]["used_at"] = time.time()
-    save_coupons(coupons)
+    if code not in coupons:
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid coupon"})
+    coupon_rec = coupons[code]
+    if coupon_rec.get("used_by"):
+        return aiohttp.web.json_response({"ok": False, "error": "Coupon already used"})
+    username = session["username"]
+    task_owner = str(coupon_rec.get("task_username") or "").lower()
+    if task_owner and task_owner != username:
+        return aiohttp.web.json_response({"ok": False, "error": "This task coupon belongs to another account"})
     users = load_users()
-    users[s["username"]]["credits"] = users[s["username"]].get("credits", 0) + credits
+    user = users.setdefault(username, {"credits": 0, "guilds": []})
+    credits = max(0, int(coupon_rec.get("credits", 0) or 0))
+    task_reset = bool(coupon_rec.get("task_id") and (user.get("active_task") or {}).get("coupon_code") == code)
+    # Mark the coupon as used exactly once and record who redeemed it.
+    coupon_rec["used_by"] = username
+    coupon_rec["used_at"] = time.time()
+    user["credits"] = int(user.get("credits", 0) or 0) + credits
+    if task_reset:
+        active = user.get("active_task") or {}
+        tasks = load_vplink_tasks()
+        for link in tasks:
+            if link.get("id") == active.get("link_id") and link.get("task_id") == coupon_rec.get("task_id"):
+                # A redeemed task URL must never be recycled for another coupon.
+                link.update({"status": "used"})
+                for key in ("assigned_to", "task_id", "assigned_at", "coupon_code_issued", "approved_at"):
+                    link.pop(key, None)
+                break
+        save_vplink_tasks(tasks)
+        user.pop("active_task", None)
+    save_coupons(coupons)
     save_users(users)
-    return aiohttp.web.json_response({"ok": True, "credits_added": credits, "new_balance": users[s["username"]]["credits"]})
+    return aiohttp.web.json_response({
+        "ok": True, "credits_added": credits, "new_balance": user["credits"],
+        "task_reset": task_reset, "coupon_status": "used"
+    })
 
 
 async def api_start_guild(request):
@@ -3568,22 +3620,351 @@ async def api_admin_login(request):
         return aiohttp.web.json_response({"ok": False, "error": str(e)})
 
 
+def load_vplink_tasks() -> list:
+    try:
+        with open(TASK_LINKS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_vplink_tasks(tasks: list):
+    tmp = TASK_LINKS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(tasks, f, indent=2)
+    os.replace(tmp, TASK_LINKS_FILE)
+
+
+async def _vplink_shorten(long_url: str) -> tuple:
+    """Create a short URL through the documented legacy VPlink /api endpoint."""
+    from urllib.parse import urlparse
+
+    token = os.environ.get("VPLINK_API_TOKEN", "").strip()
+    if not token:
+        return None, "VPLINK_API_TOKEN is not configured"
+
+    # The /st route is the website's quick-link page and may return an HTML
+    # 'Invalid Request' document. The API route returns JSON instead.
+    endpoint = "https://vplink.in/api"
+    timeout = aiohttp.ClientTimeout(total=25)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                endpoint,
+                params={"api": token, "url": long_url},
+                headers={
+                    "Accept": "application/json, text/plain;q=0.9, */*;q=0.8",
+                    "User-Agent": "DIABLO-VPlink/1.0",
+                },
+                allow_redirects=True,
+            ) as resp:
+                body = (await resp.text()).strip()
+                try:
+                    data = json.loads(body)
+                except (TypeError, ValueError):
+                    data = None
+
+                if isinstance(data, dict):
+                    status = str(data.get("status") or "").strip().lower()
+                    candidate = (
+                        data.get("shortenedUrl")
+                        or data.get("short_url")
+                        or data.get("shorturl")
+                        or data.get("url")
+                        or ""
+                    )
+                    if status in ("success", "ok") and isinstance(candidate, str):
+                        candidate = candidate.strip()
+                        parsed = urlparse(candidate)
+                        if parsed.scheme in ("http", "https") and parsed.netloc.lower() in ("vplink.in", "www.vplink.in"):
+                            return candidate, None
+
+                    message = data.get("message") or data.get("error") or data.get("detail")
+                    if message:
+                        return None, f"VPlink API (HTTP {resp.status}): {str(message)[:240]}"
+
+                # Some legacy deployments return the short URL as plain text.
+                if body.startswith(("https://vplink.in/", "http://vplink.in/")) and "<" not in body and len(body) < 500:
+                    return body, None
+
+                if resp.status != 200:
+                    return None, f"VPlink API request failed (HTTP {resp.status}): {body[:240]}"
+
+                # Do not mistake an HTML error page or the destination URL for
+                # a successfully-created short link.
+                return None, (
+                    "VPlink API returned an unrecognized response (HTTP 200). "
+                    f"Check that VPLINK_API_TOKEN is the API token from VPlink Tools/API. "
+                    f"Response: {body[:180]}"
+                )
+    except asyncio.TimeoutError:
+        return None, "VPlink API request timed out after 25 seconds"
+    except aiohttp.ClientError as exc:
+        return None, f"VPlink network error: {exc}"
+    except Exception as exc:
+        return None, f"VPlink error: {exc}"
+
+def _is_admin_request(request):
+    session = _current_user(request)
+    return bool(session and session.get("is_admin"))
+
+
+async def api_user_task(request):
+    session = _current_user(request)
+    if not session:
+        return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
+    user = load_users().get(session["username"], {})
+    return aiohttp.web.json_response({"ok": True, "task": user.get("active_task") or {"status": "ready"}})
+
+
+async def api_user_task_get(request):
+    session = _current_user(request)
+    if not session:
+        return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
+    username = session["username"]
+    users = load_users()
+    user = users.get(username, {})
+    active = user.get("active_task")
+    # Until the coupon is redeemed, always return the same task URL.
+    if active:
+        return aiohttp.web.json_response({"ok": True, "task": {
+            "task_id": active.get("task_id"), "url": active.get("url"),
+            "status": active.get("status", "assigned"),
+            "coupon_code": active.get("coupon_code")
+        }, "existing": True})
+    tasks = load_vplink_tasks()
+    link = next((x for x in tasks if x.get("status") == "available"), None)
+
+    # Coupon generation stores VPlink short URLs in coupons.json. Older builds
+    # did not copy those URLs into the task inventory, so backfill them here.
+    if not link:
+        coupons = load_coupons()
+        known_codes = {str(x.get("coupon_code", "")).upper() for x in tasks}
+        for code, coupon in coupons.items():
+            short_url = str(coupon.get("short_url", "")).strip()
+            if (not short_url or coupon.get("used_by") or coupon.get("task_id")
+                    or code.upper() in known_codes
+                    or not short_url.startswith(("http://", "https://"))):
+                continue
+            tasks.append({
+                "id": secrets.token_hex(8),
+                "coupon_code": code.upper(),
+                "destination": "https://" + code.upper() + ".com",
+                "url": short_url,
+                "status": "available",
+                "credits": int(coupon.get("credits", 4) or 4),
+                "created": coupon.get("created", time.time()),
+            })
+            known_codes.add(code.upper())
+        save_vplink_tasks(tasks)
+        link = next((x for x in tasks if x.get("status") == "available"), None)
+
+    if not link:
+        return aiohttp.web.json_response({"ok": False, "error": "No VPlink tasks are available. Your coupons may not have VPlink short URLs; check Admin Panel → Coupons."})
+    task_id = secrets.token_hex(8)
+    link.update({"status": "assigned", "assigned_to": username, "task_id": task_id, "assigned_at": time.time()})
+    user["active_task"] = {"status": "assigned", "task_id": task_id, "url": link["url"], "link_id": link["id"]}
+    users[username] = user
+    save_users(users)
+    save_vplink_tasks(tasks)
+    return aiohttp.web.json_response({"ok": True, "task": {"task_id": task_id, "url": link["url"], "status": "assigned"}, "existing": False})
+
+async def api_admin_task_links(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    tasks = load_vplink_tasks()
+    tasks.sort(key=lambda x: x.get("created", 0), reverse=True)
+    return aiohttp.web.json_response({"ok": True, "links": tasks})
+
+
+async def api_admin_coupon_import(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    body = await request.json()
+    credits = max(1, min(100000, int(body.get("credits", 4) or 4)))
+    raw_codes = str(body.get("codes", "")).splitlines()
+    if len(raw_codes) > 2000:
+        return aiohttp.web.json_response({"ok": False, "error": "Maximum 2,000 lines per import"})
+    tasks = load_vplink_tasks()
+    existing = {str(x.get("coupon_code", "")).upper() for x in tasks}
+    seen, added, duplicates, invalid, failed = set(), 0, 0, 0, 0
+    failures = []
+    for raw in raw_codes:
+        value = raw.strip()
+        if not value:
+            continue
+        if value.lower().startswith("https://"):
+            value = value[8:]
+        elif value.lower().startswith("http://"):
+            value = value[7:]
+        if value.lower().endswith(".com"):
+            value = value[:-4]
+        elif raw.strip().lower().startswith(("http://", "https://")):
+            invalid += 1
+            continue
+        code = value.strip().strip("/").upper()
+        if not re.fullmatch(r"DIABLO-[A-Z0-9]{4,32}", code):
+            invalid += 1
+            continue
+        if code in existing or code in seen:
+            duplicates += 1
+            continue
+        seen.add(code)
+        if added + failed >= 25:
+            failed += 1
+            failures.append({"code": code, "error": "Per-import API limit is 25; import the remaining codes in another batch"})
+            continue
+        short_url, error = await _vplink_shorten("https://" + code + ".com")
+        if error:
+            failed += 1
+            failures.append({"code": code, "error": error})
+            continue
+        tasks.append({"id": secrets.token_hex(8), "coupon_code": code, "destination": "https://" + code + ".com", "url": short_url, "status": "available", "credits": credits, "created": time.time()})
+        existing.add(code)
+        added += 1
+    save_vplink_tasks(tasks)
+    return aiohttp.web.json_response({"ok": True, "added": added, "duplicates": duplicates, "invalid": invalid, "failed": failed, "failures": failures, "credits": credits})
+
+
+async def api_admin_task_links_add(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    body = await request.json()
+    lines = [x.strip() for x in str(body.get("text", "")).splitlines() if x.strip()]
+    if not lines:
+        return aiohttp.web.json_response({"ok": False, "error": "Enter destination URLs"})
+    if len(lines) > 25:
+        return aiohttp.web.json_response({"ok": False, "error": "Maximum 25 URLs per request"})
+    tasks, added, failed = load_vplink_tasks(), 0, []
+    for url in lines:
+        if not url.startswith(("http://", "https://")):
+            failed.append({"input": url[:120], "error": "URL must start with http:// or https://"})
+            continue
+        short_url, error = await _vplink_shorten(url)
+        if error:
+            failed.append({"input": url[:120], "error": error})
+            continue
+        tasks.append({"id": secrets.token_hex(8), "destination": url, "url": short_url, "status": "available", "created": time.time()})
+        added += 1
+    save_vplink_tasks(tasks)
+    return aiohttp.web.json_response({"ok": True, "added": added, "failed": failed})
+
+
+async def api_admin_task_links_delete(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    body = await request.json()
+    link_id = str(body.get("id", ""))
+    tasks = load_vplink_tasks()
+    updated = [x for x in tasks if not (x.get("id") == link_id and x.get("status") == "available")]
+    if len(updated) == len(tasks):
+        return aiohttp.web.json_response({"ok": False, "error": "Available link not found"})
+    save_vplink_tasks(updated)
+    return aiohttp.web.json_response({"ok": True})
+
+
+async def api_admin_task_links_clear(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    tasks = load_vplink_tasks()
+    users = load_users()
+    for user in users.values():
+        user.pop("active_task", None)
+    save_users(users)
+    save_vplink_tasks([])
+    return aiohttp.web.json_response({"ok": True, "removed": len(tasks)})
+
+
+async def api_admin_task_links_approve(request):
+    if not _is_admin_request(request):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
+    body = await request.json()
+    username = str(body.get("username", "")).strip().lower()
+    task_id = str(body.get("task_id", "")).strip()
+    users = load_users()
+    user = users.get(username)
+    if not user:
+        return aiohttp.web.json_response({"ok": False, "error": "User not found"})
+    active = user.get("active_task") or {}
+    if active.get("task_id") != task_id or active.get("status") != "assigned":
+        return aiohttp.web.json_response({"ok": False, "error": "Pending task not found"})
+    tasks = load_vplink_tasks()
+    link = next((x for x in tasks if x.get("id") == active.get("link_id") and x.get("task_id") == task_id and x.get("assigned_to") == username), None)
+    if not link:
+        return aiohttp.web.json_response({"ok": False, "error": "Task link inventory record not found"})
+    coupons = load_coupons()
+    # Prefer the coupon whose VPlink short URL was assigned as this task.
+    # This keeps the task URL and the redeem code paired correctly.
+    linked_code = str(link.get("coupon_code", "")).upper()
+    available = None
+    if linked_code:
+        linked_rec = coupons.get(linked_code)
+        if linked_rec and not linked_rec.get("used_by") and not linked_rec.get("task_id"):
+            available = (linked_code, linked_rec)
+    if not available:
+        available = next(((code, rec) for code, rec in coupons.items()
+                          if not rec.get("used_by") and not rec.get("task_id")
+                          and rec.get("short_url")), None)
+    if not available:
+        return aiohttp.web.json_response({"ok": False, "error": "No unused coupon with a VPlink short URL. Generate VPlink coupons in Admin Panel first."})
+    coupon, coupon_rec = available
+    coupon_rec["task_id"] = task_id
+    coupon_rec["task_username"] = username
+    user["active_task"] = {"status": "coupon_ready", "task_id": task_id, "url": active.get("url"), "link_id": active.get("link_id"), "coupon_code": coupon}
+    link.update({"status": "completed", "coupon_code_issued": coupon, "approved_at": time.time()})
+    save_users(users)
+    save_coupons(coupons)
+    save_vplink_tasks(tasks)
+    return aiohttp.web.json_response({"ok": True, "coupon": coupon})
+
 async def api_admin_create_coupon(request):
     s = _current_user(request)
     if not s or not s.get("is_admin"):
-        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"})
-    body = await request.json()
-    credits = max(1, int(body.get("credits", 1)))
-    count = max(1, min(20, int(body.get("count", 1))))
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+    try:
+        body = await request.json()
+        credits = int(body.get("credits", 1))
+        count = int(body.get("count", 1))
+        if credits < 1 or credits > 100000:
+            raise ValueError("Credits must be between 1 and 100000.")
+        if count < 1 or count > 20:
+            raise ValueError("Quantity must be between 1 and 20.")
+    except (ValueError, TypeError, AttributeError) as e:
+        return aiohttp.web.json_response({"ok": False, "error": str(e) or "Invalid coupon settings."}, status=400)
+
     coupons = load_coupons()
-    codes = []
-    now_t = time.time()
+    generated, failures = [], []
     for _ in range(count):
         code = "DIABLO-" + secrets.token_hex(4).upper()
-        coupons[code] = {"credits": credits, "created": now_t, "used_by": None}
-        codes.append(code)
-    save_coupons(coupons)
-    return aiohttp.web.json_response({"ok": True, "code": codes[0], "codes": codes, "credits": credits, "count": len(codes)})
+        while code in coupons:
+            code = "DIABLO-" + secrets.token_hex(4).upper()
+        try:
+            short_url, shorten_error = await _vplink_shorten(f"https://{code}.com")
+            if shorten_error:
+                raise RuntimeError(f"VPlink: {shorten_error}")
+            if not short_url or short_url.rstrip("/") == f"https://{code}.com":
+                raise RuntimeError("VPlink did not return a valid shortened URL.")
+            coupons[code] = {"credits": credits, "created": time.time(), "used_by": None, "short_url": short_url}
+            generated.append({"code": code, "short_url": short_url})
+        except Exception as e:
+            failures.append({"code": code, "error": str(e) or e.__class__.__name__})
+
+    if generated:
+        save_coupons(coupons)
+    ok = len(generated) > 0
+    return aiohttp.web.json_response({
+        "ok": ok,
+        "code": generated[0]["code"] if generated else "",
+        "codes": [x["code"] for x in generated],
+        "generated": generated,
+        "credits": credits,
+        "count": len(generated),
+        "failed": len(failures),
+        "failures": failures,
+        "error": "" if ok else (failures[0]["error"] if failures else "No coupons were generated."),
+    }, status=200 if ok else 502)
 
 
 async def api_admin_coupons(request):
@@ -3889,6 +4270,8 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/auth/logout", api_logout)
     app.router.add_get("/api/auth/me", api_me)
     app.router.add_post("/api/user/redeem", api_redeem)
+    app.router.add_get("/api/user/task", api_user_task)
+    app.router.add_post("/api/user/task/get", api_user_task_get)
     app.router.add_post("/api/user/start_guild", api_start_guild)
     app.router.add_post("/api/user/change_password", api_change_password)
     app.router.add_get("/api/user/squad_info", api_squad_info)
@@ -3898,6 +4281,12 @@ def create_web_app() -> aiohttp.web.Application:
     # Admin APIs
     app.router.add_post("/api/admin/login", api_admin_login)
     app.router.add_post("/api/admin/coupon/create", api_admin_create_coupon)
+    app.router.add_post("/api/admin/coupon/import", api_admin_coupon_import)
+    app.router.add_get("/api/admin/task-links", api_admin_task_links)
+    app.router.add_post("/api/admin/task-links/add", api_admin_task_links_add)
+    app.router.add_post("/api/admin/task-links/delete", api_admin_task_links_delete)
+    app.router.add_post("/api/admin/tasks/clear-old", api_admin_task_links_clear)
+    app.router.add_post("/api/admin/task-links/approve", api_admin_task_links_approve)
     app.router.add_post("/api/admin/coupon/delete", api_admin_coupon_delete)
     app.router.add_get("/api/admin/coupons", api_admin_coupons)
     app.router.add_get("/api/admin/users", api_admin_users)
