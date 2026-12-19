@@ -173,12 +173,35 @@ def _get_regional_ip(region: Optional[str]) -> str:
 WEB_HOST = '0.0.0.0'
 WEB_PORT = 20333
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-ACCOUNTS_FILE = os.path.join(CURRENT_DIR, 'accounts.json')
-TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, 'token_cache.json')
-DEVICES_FILE = os.path.join(CURRENT_DIR, 'devices.json')
-CLAN_STATE_FILE = os.path.join(CURRENT_DIR, 'clan_state.json')
-GLORY_FILE = os.path.join(CURRENT_DIR, 'glory.json')
-TEAMS_DIR = os.path.join(CURRENT_DIR, 'teams')
+DATA_DIR = os.environ.get('DATA_DIR') or (
+    '/data' if (os.environ.get('RAILWAY_ENVIRONMENT') or os.environ.get('RAILWAY_PROJECT_ID') or os.environ.get('RAILWAY_SERVICE_ID')) else CURRENT_DIR
+)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+def _persistent_path(filename):
+    destination = os.path.join(DATA_DIR, filename)
+    legacy = os.path.join(CURRENT_DIR, filename)
+    if destination != legacy and not os.path.exists(destination) and os.path.isfile(legacy):
+        try:
+            import shutil
+            shutil.copy2(legacy, destination)
+        except Exception as exc:
+            print(f'[DIABLO WARN] Could not migrate {filename} to DATA_DIR: {exc}', flush=True)
+    return destination
+
+ACCOUNTS_FILE = _persistent_path('accounts.json')
+TOKEN_CACHE_FILE = _persistent_path('token_cache.json')
+DEVICES_FILE = _persistent_path('devices.json')
+CLAN_STATE_FILE = _persistent_path('clan_state.json')
+GLORY_FILE = _persistent_path('glory.json')
+TEAMS_DIR = os.path.join(DATA_DIR, 'teams')
+if DATA_DIR != CURRENT_DIR and os.path.isdir(os.path.join(CURRENT_DIR, 'teams')):
+    try:
+        import shutil
+        shutil.copytree(os.path.join(CURRENT_DIR, 'teams'), TEAMS_DIR, dirs_exist_ok=True)
+    except Exception as exc:
+        print(f'[DIABLO WARN] Could not migrate teams to DATA_DIR: {exc}', flush=True)
+os.makedirs(TEAMS_DIR, exist_ok=True)
 TOKEN_CACHE_TTL = 21600
 START_MATCH_INTERVAL = 0.015
 NEW_MATCH_DELAY = 6.0
