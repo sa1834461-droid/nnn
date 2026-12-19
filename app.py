@@ -80,16 +80,41 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_HOST = "0.0.0.0"
 WEB_PORT = int(os.environ.get("PORT", 20000))
 
-ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
-TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, "token_cache.json")
-DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
-GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
-CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
-USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
-COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
-TASK_LINKS_FILE = os.path.join(CURRENT_DIR, "vplink_tasks.json")
-NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
-TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
+# Railway Persistent Volume: mount the volume at /data. Outside Railway,
+# keep data beside the application unless DATA_DIR is explicitly configured.
+DATA_DIR = os.environ.get("DATA_DIR") or (
+    "/data" if (os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID") or os.environ.get("RAILWAY_SERVICE_ID")) else CURRENT_DIR
+)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+def _persistent_path(filename: str) -> str:
+    destination = os.path.join(DATA_DIR, filename)
+    legacy = os.path.join(CURRENT_DIR, filename)
+    if destination != legacy and not os.path.exists(destination) and os.path.isfile(legacy):
+        try:
+            import shutil
+            shutil.copy2(legacy, destination)
+        except Exception as exc:
+            print(f"[DIABLO WARN] Could not migrate {filename} to DATA_DIR: {exc}", flush=True)
+    return destination
+
+ACCOUNTS_FILE = _persistent_path("accounts.json")
+TOKEN_CACHE_FILE = _persistent_path("token_cache.json")
+DEVICES_FILE = _persistent_path("devices.json")
+GLORY_FILE = _persistent_path("glory.json")
+CLAN_HISTORY_FILE = _persistent_path("clan_history.json")
+USERS_FILE = _persistent_path("users.json")
+COUPONS_FILE = _persistent_path("coupons.json")
+TASK_LINKS_FILE = _persistent_path("vplink_tasks.json")
+NOTICES_FILE = _persistent_path("notices.json")
+TEAMS_DIR = os.path.join(DATA_DIR, "teams")
+if DATA_DIR != CURRENT_DIR and os.path.isdir(os.path.join(CURRENT_DIR, "teams")):
+    try:
+        import shutil
+        shutil.copytree(os.path.join(CURRENT_DIR, "teams"), TEAMS_DIR, dirs_exist_ok=True)
+    except Exception as exc:
+        print(f"[DIABLO WARN] Could not migrate teams to DATA_DIR: {exc}", flush=True)
+
 TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
 
