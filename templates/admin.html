@@ -860,9 +860,10 @@ async function createCoupon(){
         const d = await r.json();
         if(d.ok){
             const items = d.generated || [];
+            window._lastGeneratedCouponCodes=items.map(x=>x.code);
             msg.className = d.failed ? "msg err" : "msg ok";
             msg.innerHTML = "<b>✅ " + items.length + " coupon(s) generated and automatically converted.</b>" +
-                (items.length>1 ? '<div style="margin-top:8px"><button class="adm-sm gold" type="button" onclick="copyTextSafe('+JSON.stringify("__CODES__")+',\\'Copied all coupons\\')">Copy all</button></div>'.replace(JSON.stringify("__CODES__"),JSON.stringify(items.map(x=>x.code).join("\n"))) : "") +
+                (items.length>1 ? '<div style="margin-top:8px"><button class="adm-sm gold" type="button" onclick="copyGeneratedCoupons()">Copy all</button></div>' : "") +
                 items.map(x => '<div style="margin-top:7px;overflow-wrap:anywhere"><b>'+esc(x.code)+'</b> · '+esc(x.short_url)+' <button class="adm-sm gold" type="button" onclick="copyCode(\''+esc(x.code)+'\')">Copy code</button></div>').join("") +
                 (d.failed ? "<div style='margin-top:8px'>Failed: "+d.failed+". "+(d.failures||[]).map(x=>esc(x.error||x.code||"Error")).join("; ")+"</div>" : "");
             toast("Created " + items.length + " VPlink coupon(s)", items.length ? "success" : "error");
@@ -1135,9 +1136,14 @@ async function copyTextSafe(value, successMessage){
 function copyCode(code){ return copyTextSafe(code,"Coupon code copied"); }
 function copyAllCoupons(){
     const codes=window._adminVisibleCouponCodes||[];
-    if(codes.length>1)return copyTextSafe(codes.join("\\n"),"Copied "+codes.length+" coupon codes");
+    if(codes.length>1)return copyTextSafe(codes.join("\n"),"Copied "+codes.length+" coupon codes");
     if(codes.length===1)return copyCode(codes[0]);
     toast("No coupons to copy","error");
+}
+function copyGeneratedCoupons(){
+    const codes=window._lastGeneratedCouponCodes||[];
+    if(codes.length>1)return copyTextSafe(codes.join("\n"),"Copied "+codes.length+" generated coupons");
+    if(codes.length===1)return copyCode(codes[0]);
 }
 
 document.getElementById("admin-search").addEventListener("input", e=>{
