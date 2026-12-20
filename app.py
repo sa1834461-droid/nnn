@@ -2806,7 +2806,15 @@ async def api_redeem(request):
     if not session:
         return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
     body = await request.json()
-    code = str(body.get("code", "")).strip().upper()
+    raw_code = str(body.get("code", "")).strip().upper()
+    # Accept a coupon code, bare domain, or full URL (optional trailing slash).
+    raw_code = raw_code.split("?", 1)[0].split("#", 1)[0]
+    if "://" in raw_code:
+        raw_code = raw_code.split("://", 1)[1]
+    raw_code = raw_code.split("/", 1)[0]
+    if raw_code.startswith("WWW."):
+        raw_code = raw_code[4:]
+    code = raw_code[:-4] if raw_code.endswith(".COM") else raw_code
     coupons = load_coupons()
     if code not in coupons:
         return aiohttp.web.json_response({"ok": False, "error": "Invalid coupon"})
