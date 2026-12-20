@@ -535,6 +535,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
                 <button class="adm-chip-btn active" type="button" data-cf="all" onclick="setCouponFilter('all',this)">All</button>
                 <button class="adm-chip-btn" type="button" data-cf="unused" onclick="setCouponFilter('unused',this)">Unused</button>
                 <button class="adm-chip-btn" type="button" data-cf="used" onclick="setCouponFilter('used',this)">Used</button>
+                <button class="adm-chip-btn gold" id="copy-all-coupons" type="button" onclick="copyAllCoupons()" style="display:none"><i class="fa-solid fa-copy"></i>Copy all</button>
                 <button class="adm-chip-btn danger" type="button" onclick="clearUsedCoupons()"><i class="fa-solid fa-trash"></i>Clear Used</button>
             </div>
         </div>
@@ -861,6 +862,7 @@ async function createCoupon(){
             const items = d.generated || [];
             msg.className = d.failed ? "msg err" : "msg ok";
             msg.innerHTML = "<b>✅ " + items.length + " coupon(s) generated and automatically converted.</b>" +
+                (items.length>1 ? '<div style="margin-top:8px"><button class="adm-sm gold" type="button" onclick="copyTextSafe('+JSON.stringify("__CODES__")+',\\'Copied all coupons\\')">Copy all</button></div>'.replace(JSON.stringify("__CODES__"),JSON.stringify(items.map(x=>x.code).join("\n"))) : "") +
                 items.map(x => '<div style="margin-top:7px;overflow-wrap:anywhere"><b>'+esc(x.code)+'</b> · '+esc(x.short_url)+' <button class="adm-sm gold" type="button" onclick="copyCode(\''+esc(x.code)+'\')">Copy code</button></div>').join("") +
                 (d.failed ? "<div style='margin-top:8px'>Failed: "+d.failed+". "+(d.failures||[]).map(x=>esc(x.error||x.code||"Error")).join("; ")+"</div>" : "");
             toast("Created " + items.length + " VPlink coupon(s)", items.length ? "success" : "error");
@@ -999,6 +1001,9 @@ async function loadCoupons(){
         let list = d.ok ? (d.coupons || []) : [];
         if(_couponFilter === "unused") list = list.filter(c=>!c.used_by);
         if(_couponFilter === "used") list = list.filter(c=>Boolean(c.used_by));
+        window._adminVisibleCouponCodes=list.map(c=>String(c.code||"")).filter(Boolean);
+        const copyAllButton=document.getElementById("copy-all-coupons");
+        if(copyAllButton)copyAllButton.style.display=window._adminVisibleCouponCodes.length>1?"inline-flex":"none";
         if(!list.length){ box.innerHTML = '<div class="empty"><i class="fa-solid fa-ticket"></i>No matching coupons</div>'; return; }
         box.innerHTML = list.map(c => `
             <div class="row" style="flex-wrap:wrap">
@@ -1106,9 +1111,33 @@ async function loadHistory(){
     }catch(e){}
 }
 
-function copyCode(code){
-    if(navigator.clipboard){ navigator.clipboard.writeText(code).then(()=>toast("Copied", "success")); }
-    else { toast("Code: " + code, "info"); }
+async function copyTextSafe(value, successMessage){
+    const textValue=String(value||"").trim();
+    if(!textValue){toast("Nothing to copy","error");return false;}
+    try{
+        if(navigator.clipboard && window.isSecureContext){
+            await navigator.clipboard.writeText(textValue);
+        }else{
+            const area=document.createElement("textarea");
+            area.value=textValue;area.setAttribute("readonly","");
+            area.style.position="fixed";area.style.opacity="0";
+            document.body.appendChild(area);area.select();
+            const copied=document.execCommand("copy");area.remove();
+            if(!copied)throw new Error("Clipboard permission denied");
+        }
+        toast(successMessage||"Copied to clipboard","success");
+        return true;
+    }catch(e){
+        toast("Copy blocked by browser. Allow clipboard access and try again.","error");
+        return false;
+    }
+}
+function copyCode(code){ return copyTextSafe(code,"Coupon code copied"); }
+function copyAllCoupons(){
+    const codes=window._adminVisibleCouponCodes||[];
+    if(codes.length>1)return copyTextSafe(codes.join("\\n"),"Copied "+codes.length+" coupon codes");
+    if(codes.length===1)return copyCode(codes[0]);
+    toast("No coupons to copy","error");
 }
 
 document.getElementById("admin-search").addEventListener("input", e=>{
