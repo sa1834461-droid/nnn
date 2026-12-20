@@ -536,7 +536,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
                 <button class="adm-chip-btn" type="button" data-cf="unused" onclick="setCouponFilter('unused',this)">Unused</button>
                 <button class="adm-chip-btn" type="button" data-cf="used" onclick="setCouponFilter('used',this)">Used</button>
                 <button class="adm-chip-btn gold" id="copy-all-coupons" type="button" onclick="copyAllCoupons()" style="display:none"><i class="fa-solid fa-copy"></i>Copy all</button>
-                <button class="adm-chip-btn danger" type="button" onclick="clearUsedCoupons()"><i class="fa-solid fa-trash"></i>Clear Used</button>
+                <button class="adm-chip-btn danger" type="button" onclick="clearUsedCoupons()"><i class="fa-solid fa-trash"></i>Delete All Used</button>
             </div>
         </div>
         <div class="scroll" id="coupons-box"><div class="empty"><i class="fa-solid fa-ticket"></i>Loading...</div></div>
@@ -918,13 +918,14 @@ async function deleteCoupon(code){
 }
 
 async function clearUsedCoupons(){
-    if(!(await adminConfirm("Clear Used Coupons", "Remove all already redeemed coupons?"))) return;
+    if(!(await adminConfirm("Delete All Used Coupons", "Permanently delete every already-redeemed coupon? Unused coupons will remain untouched."))) return;
     try{
         const r = await fetch("/api/admin/coupon/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({mode:"used"})});
         const d = await r.json();
-        toast("Cleared " + (d.removed||0) + " used coupons", "success");
-        loadCoupons(); loadStats();
-    }catch(e){ toast("Failed", "error"); }
+        if(!r.ok || !d.ok){ toast(d.error || "Could not delete used coupons", "error"); return; }
+        toast("Deleted " + (d.removed||0) + " used coupon(s)", "success");
+        await Promise.all([loadCoupons(), loadStats()]);
+    }catch(e){ toast("Failed to delete used coupons", "error"); }
 }
 
 async function loadVPlinks(){
